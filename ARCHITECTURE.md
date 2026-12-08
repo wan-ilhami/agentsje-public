@@ -1,42 +1,47 @@
 # Architecture
 
-```
- browser (Next.js + Three.js)          backend (Bun)                         on this machine
- ┌──────────────────────────┐ HTTP/SSE ┌────────────────────────────┐
- │ office: 3D floor, desks  │◄────────►│ http      routes, auth     │
- │ panels: tasks, diffs,    │          │ app       task engine      │──► Postgres (task tree)
- │ templates, usage         │          │ domain    pure rules       │──► coding-agent CLI (one process per run)
- └──────────────────────────┘          │ infra     adapters         │──► git worktrees per task
-                                       └────────────────────────────┘
- data on disk: agents/<dept>/<id>.md · skills/<name>/SKILL.md · rules/ · commands/
+```mermaid
+flowchart LR
+  B[Browser: Next.js + Three.js office] -->|/api, live stream| P[Next server proxy]
+  P -->|bearer token| H[Backend: Bun HTTP API]
+  H --> O[Task engine]
+  O --> D[(Postgres: task tree, notes, schedules, memory)]
+  O -->|plan mode| A[Coding-agent CLI, sandboxed]
+  O -->|coding mode| C[Throwaway Docker container]
+  C -->|internal network| X[Egress allowlist proxy]
+  X -->|HTTPS, allowlisted hosts| E[Engine APIs]
+  O -.-> W[Slack / Discord / webhooks]
+  P -.->|optional| S[Single sign-on]
 ```
 
-## Backend — ports and adapters
+The browser only talks to the Next.js server. Its proxy adds the API token and forwards to the backend, so the browser
+never holds a credential. Everything runs on one machine.
 
-- **domain** — pure logic: loading agents, building prompts, parsing delegation and file hand-over lines, schedules,
-  usage and budget maths, auth token checks. No IO.
-- **app** — the task engine. Queues work per agent (one task at a time), runs delegations in parallel, and resumes
-  the parent to synthesise once every child has settled. Talks to the outside only through interfaces.
-- **infra** — the only code that touches Postgres, the agent CLI, git worktrees, the filesystem and server-sent events.
-- **http** — routing, bearer-token auth with admin and viewer roles, rate limiting, request logging.
+## Backend: ports and adapters
+
+- **domain**: pure logic (agents, prompts, delegation and hand-over parsing, schedules, usage and budget maths, auth checks).
+- **app**: the task engine. One task per agent at a time, FIFO queue, parallel delegation, parent resumes to synthesise.
+- **infra**: the only code touching Postgres, the agent CLI, Docker, git worktrees, the filesystem and server-sent events.
+- **http**: routing, bearer auth with admin and viewer roles, rate limiting, request logging, metrics.
 
 ## Task lifecycle
 
 `queued → working → (waiting → synth → working →) done | failed`
 
-A gated coding task first runs in plan mode and waits in `approval`; approving it reruns the same agent in code mode
-with the plan attached. Every run has a timeout and can be cancelled; cancelling a parent cancels its open children.
+A gated coding task first runs in plan mode and waits in `approval`; approving reruns it in code mode with the plan
+attached, rejecting or revising (with line notes) fails it or queues a new plan pass. Runs have a timeout and can be cancelled.
 
 ## Safety rails
 
-- Agents run sandboxed in plan mode by default; write access is granted per agent, never globally.
-- Task repositories must sit inside an allow-listed set of roots.
-- Delegation depth, fan-out and chain length are capped, and repeated steps are refused.
-- Webhooks go to https (or localhost) only; private address ranges are refused and the resolved IP is pinned.
-- Without an API token the server binds to localhost only.
+- Plan mode runs sandboxed with a minimal environment; coding mode runs only inside a locked-down container
+  (non-root, no capabilities, read-only root, memory and process limits). No container engine means no coding task.
+- The container reaches the internet only through an allowlist proxy; everything else is refused.
+- Task repositories must sit inside allow-listed roots; delegation depth, fan-out, chain length and token budgets are capped.
+- User-supplied text in prompts is marked untrusted; delegation lines are read only from the model's own final reply.
+- Webhooks go to https (or localhost) only; private ranges are refused and the resolved address is pinned.
 
 ## Frontend
 
-A Next.js client with a Three.js office scene. State comes from the REST API plus a server-sent event stream that
-resyncs after reconnects. All logic that can be pure (formatting, filtering, diff parsing, pathfinding) lives in plain
-modules with unit tests; end-to-end specs drive the office in a real browser.
+A Next.js client with a Three.js office scene, a board with review and diff comments, and management views. State comes
+from the REST API, TanStack Query for reads and a server-sent event stream that resyncs after reconnects. Pure logic is
+in plain modules with unit tests; end-to-end specs drive the office in a real browser.
